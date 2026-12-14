@@ -1,6 +1,6 @@
 
 NODE_RANK=0
-NUM_GPUS=2
+NUM_GPUS=${NUM_GPUS:-1}
 outdir=pretrained/r2r_ce/mlm.sap_habitat_depth
 
 # train
