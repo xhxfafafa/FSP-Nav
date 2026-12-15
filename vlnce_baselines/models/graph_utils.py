@@ -193,7 +193,7 @@ class GraphMap(object):
     def update_graph(self, prev_vp, step_id,
                            cur_vp, cur_pos, cur_embeds,
                            cand_vp, cand_pos, cand_embeds, 
-                           cand_real_pos):
+                           cand_real_pos, source_ids=None):
         # 1. connect prev_vp
         self.graph_nx.add_node(cur_vp)
         if prev_vp is not None:
@@ -245,6 +245,10 @@ class GraphMap(object):
                     if self.has_real_pos:
                         self.ghost_real_pos[gvp] = [cand_real_pos[i]]
         
+                # Record the actual assignment after merging, before ghost deletion.
+                if source_ids is not None:
+                    source_ids[i] = gvp
+
         self.ghost_aug_pos = deepcopy(self.ghost_mean_pos)
         if self.ghost_aug != 0:
             for gvp, gpos in self.ghost_aug_pos.items():

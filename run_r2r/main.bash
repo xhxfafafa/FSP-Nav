@@ -28,15 +28,15 @@ flag1="--exp_name release_r2r
       MODEL.pretrained_path pretrained/ETP/mlm.sap_r2r/ckpts/model_step_82500.pt
       "
 
-flag2=" --exp_name release_r2r
-      --run-type eval
+eval_checkpoint=${FSP_CHECKPOINT:-data/logs/checkpoints/release_r2r/ckpt.iter12000.pth}
+eval_name=${FSP_EXP_NAME:-release_r2r}
+flag2=" --run-type eval
       --exp-config run_r2r/iter_train.yaml
       SIMULATOR_GPU_IDS ${GPU_IDS}
       TORCH_GPU_IDS ${GPU_IDS}
       GPU_NUMBERS ${NUM_GPUS}
       NUM_ENVIRONMENTS ${NUM_ENVIRONMENTS}
       TASK_CONFIG.SIMULATOR.HABITAT_SIM_V0.ALLOW_SLIDING True
-      EVAL.CKPT_PATH_DIR data/logs/checkpoints/release_r2r/ckpt.iter12000.pth
       IL.back_algo control
       "
 
@@ -61,7 +61,12 @@ case $mode in
       ;;
       eval)
       echo "###### eval mode ######"
-      python -m torch.distributed.launch --nproc_per_node="${NUM_GPUS}" --master_port "$2" run.py $flag2
+      if [[ -n "${FSP_CHECKPOINT:-}" && ! -f "$eval_checkpoint" ]]; then
+            echo "Missing FSP_CHECKPOINT: $eval_checkpoint" >&2
+            exit 1
+      fi
+      python -m torch.distributed.launch --nproc_per_node="${NUM_GPUS}" --master_port "$2" run.py \
+            --exp_name "$eval_name" $flag2 EVAL.CKPT_PATH_DIR "$eval_checkpoint"
       ;;
       infer)
       echo "###### infer mode ######"

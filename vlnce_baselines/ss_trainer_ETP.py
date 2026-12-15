@@ -56,6 +56,10 @@ from copy import deepcopy
 from torch.cuda.amp import autocast, GradScaler
 from vlnce_baselines.common.ops import pad_tensors_wgrad, gen_seq_masks
 from torch.nn.utils.rnn import pad_sequence
+from fsp_diagnostics import SourceHistory, finish_episode
+from vlnce_baselines.models.fsp_stop import (
+    InstructionSegments, StopPlanner, graph_inputs, trace_fields, training_losses,
+)
 
 
 @baseline_registry.register_trainer(name="SS-ETP")
@@ -63,6 +67,13 @@ class RLTrainer(BaseVLNCETrainer):
     def __init__(self, config=None):
         super().__init__(config)
         self.max_len = int(config.IL.max_traj_len) #  * 0.97 transfered gt path got 0.96 spl
+
+        self.stop_head = None
+        self.stop_mode = config.FSP.MODE
+        if self.stop_mode not in ("baseline", "S2", "S3", "S4", "S5"):
+            raise ValueError("FSP.MODE must be baseline, S2, S3, S4 or S5")
+        if self.stop_mode != "baseline" and config.MODEL.task_type != "r2r":
+            raise ValueError("FSP instruction segmentation requires R2R BERT WordPiece IDs")
 
     def _make_dirs(self):
         if self.config.local_rank == 0:
@@ -72,6 +83,15 @@ class RLTrainer(BaseVLNCETrainer):
                 self._make_results_dir()
 
     def save_checkpoint(self, iteration: int):
+        if self.stop_head is not None:
+            head = self.stop_head.module if isinstance(self.stop_head, DDP) else self.stop_head
+            os.makedirs(self.config.CHECKPOINT_FOLDER, exist_ok=True)
+            path = os.path.join(self.config.CHECKPOINT_FOLDER, f"stop.iter{iteration}.pt")
+            torch.save(dict(variant=head.variant, iteration=iteration,
+                            base=os.path.basename(self.config.IL.ckpt_to_load),
+                            state_dict=head.state_dict(), optim_state=self.optimizer.state_dict()), path)
+            logger.info(f"Saved stop adapter: {path}")
+            return
         torch.save(
             obj={
                 "state_dict": self.policy.state_dict(),
@@ -179,12 +199,57 @@ class RLTrainer(BaseVLNCETrainer):
 
         return observation_space, action_space
 
+    def _initialize_stop(self, training):
+        cfg = self.config
+        if cfg.IL.is_requeue:
+            raise ValueError("Use FSP.WEIGHTS for stop adapter resume, with IL.is_requeue False")
+        if training and self.stop_mode == "S5":
+            raise ValueError("Train S4 once, then evaluate its weights in S4 and S5")
+        if not training and not cfg.FSP.WEIGHTS:
+            raise ValueError("Evaluation/inference requires trained FSP.WEIGHTS")
+        base_path = cfg.IL.ckpt_to_load
+        # Accept both single-GPU and DDP ETPNav checkpoints. Do not silently
+        # evaluate a partially loaded backbone with random navigation layers.
+        checkpoint = self.load_checkpoint(base_path, map_location="cpu")
+        state = {k.replace("net.module.", "net.", 1): v
+                 for k, v in checkpoint["state_dict"].items()}
+        missing, extra = self.policy.load_state_dict(state, strict=False)
+        trainable_missing = set(missing).intersection(name for name, _ in self.policy.named_parameters())
+        if trainable_missing:
+            raise ValueError("Missing ETPNav parameters: %s" % sorted(trainable_missing)[:5])
+        if extra:
+            logger.info(f"Ignored {len(extra)} additional checkpoint entries")
+        self.policy.requires_grad_(False)
+        self.policy.eval()
+        self.segmenter = InstructionSegments()
+        variant = "S4" if self.stop_mode == "S5" else self.stop_mode
+        head = StopPlanner(variant).to(self.device)
+        start = 0
+        self.optimizer = torch.optim.AdamW(head.parameters(), lr=cfg.IL.lr) if training else None
+        if cfg.FSP.WEIGHTS:
+            adapter = torch.load(cfg.FSP.WEIGHTS, map_location="cpu")
+            if adapter["variant"] != variant or adapter["base"] != os.path.basename(base_path):
+                raise ValueError("Stop adapter variant or base checkpoint name does not match")
+            head.load_state_dict(adapter["state_dict"], strict=True)
+            start = adapter["iteration"]
+            if training:
+                if start >= cfg.IL.iters:
+                    raise ValueError("Set IL.iters above the saved adapter iteration to resume")
+                self.optimizer.load_state_dict(adapter["optim_state"])
+        head.train(training)
+        if training and self.world_size > 1:
+            head = DDP(head, device_ids=[self.device], broadcast_buffers=False)
+        self.stop_head = head
+        logger.info(f"FSP {self.stop_mode}, frozen base {base_path}, adapter iteration {start}")
+        return start
+
     def _initialize_policy(
         self,
         config: Config,
         load_from_ckpt: bool,
         observation_space: Space,
         action_space: Space,
+        training=False,
     ):
         start_iter = 0
         policy = baseline_registry.get_policy(self.config.MODEL.policy_name)
@@ -204,6 +269,10 @@ class RLTrainer(BaseVLNCETrainer):
         self.policy.to(self.device)
         self.waypoint_predictor.to(self.device)
         self.num_recurrent_layers = self.policy.net.num_recurrent_layers
+        if self.stop_mode != "baseline":
+            if not load_from_ckpt:
+                raise ValueError("FSP requires IL.load_from_ckpt True and a trained ETPNav checkpoint")
+            return self._initialize_stop(training)
 
         if self.config.GPU_NUMBERS > 1:
             print('Using', self.config.GPU_NUMBERS,'GPU!')
@@ -275,11 +344,13 @@ class RLTrainer(BaseVLNCETrainer):
             oracle_cand_idx = self.envs.call(["get_cand_idx"]*self.envs.num_envs, kargs)
             return oracle_cand_idx
 
-    def _teacher_action_new(self, batch_gmap_vp_ids, batch_no_vp_left):
+    def _teacher_action_new(self, batch_gmap_vp_ids, batch_no_vp_left, distance_history=None):
         teacher_actions = []
         cur_episodes = self.envs.current_episodes()
         for i, (gmap_vp_ids, gmap, no_vp_left) in enumerate(zip(batch_gmap_vp_ids, self.gmaps, batch_no_vp_left)):
             curr_dis_to_goal = self.envs.call_at(i, "current_dist_to_goal")
+            if distance_history is not None:
+                distance_history[i].append(float(curr_dis_to_goal))
             if curr_dis_to_goal < 1.5:
                 teacher_actions.append(0)
             else:
@@ -454,6 +525,7 @@ class RLTrainer(BaseVLNCETrainer):
             self.config.IL.load_from_ckpt,
             observation_space=observation_space,
             action_space=action_space,
+            training=True,
         )
 
         total_iter = self.config.IL.iters
@@ -480,8 +552,12 @@ class RLTrainer(BaseVLNCETrainer):
                 self.save_checkpoint(cur_iter)
         
     def _train_interval(self, interval, ml_weight, sample_ratio):
-        self.policy.train()
-        if self.world_size > 1:
+        if self.stop_head is not None:
+            self.policy.eval()
+            self.stop_head.train()
+        else:
+            self.policy.train()
+        if self.world_size > 1 and self.stop_head is None:
             self.policy.net.module.rgb_encoder.eval()
             self.policy.net.module.depth_encoder.eval()
         else:
@@ -591,6 +667,43 @@ class RLTrainer(BaseVLNCETrainer):
             eps_to_eval = min(self.config.EVAL.EPISODE_COUNT, sum(self.envs.number_of_episodes))
         self.stat_eps = {}
         self.pbar = tqdm.tqdm(total=eps_to_eval) if self.config.use_pbar else None
+        self.stop_trace_path = None
+        self.p0_trace_path = None
+        self.eval_stop_bias = float(os.environ.get("FSP_STOP_BIAS", "0"))
+        if not math.isfinite(self.eval_stop_bias):
+            raise ValueError("FSP_STOP_BIAS must be finite")
+        if self.eval_stop_bias and self.stop_head is not None:
+            raise ValueError("FSP_STOP_BIAS is reserved for the S1 baseline control")
+        if self.eval_stop_bias:
+            logger.info(f"Evaluation STOP logit bias: {self.eval_stop_bias}")
+        if os.environ.get("FSP_TRACE_P0") == "1":
+            os.makedirs(self.config.RESULTS_DIR, exist_ok=True)
+            split = self.config.TASK_CONFIG.DATASET.SPLIT
+            self.p0_run = dict(
+                checkpoint=checkpoint_path, split=split, seed=self.config.TASK_CONFIG.SEED,
+                max_len=self.max_len, back_algo=self.config.IL.back_algo,
+                merge_ghost=self.config.MODEL.merge_ghost, consume_ghost=self.config.MODEL.consume_ghost,
+                source_radius=self.config.IL.loc_noise, source_angle_deg=15,
+                sliding=self.config.TASK_CONFIG.SIMULATOR.HABITAT_SIM_V0.ALLOW_SLIDING,
+                world_size=self.world_size, stop_bias=self.eval_stop_bias,
+                fast_eval=self.config.EVAL.fast_eval, tryout=self.config.IL.tryout,
+            )
+            if self.stop_head is not None:
+                self.p0_run.update(stop_mode=self.stop_mode, stop_weights=self.config.FSP.WEIGHTS)
+            self.p0_trace_path = os.path.join(
+                self.config.RESULTS_DIR,
+                f"p0_{os.path.basename(checkpoint_path)}_{split}_r{self.local_rank}.jsonl",
+            )
+            with open(self.p0_trace_path, "w"):
+                pass
+            logger.info(f"P0 diagnostics: {self.p0_trace_path}")
+        if os.environ.get("FSP_TRACE_STOP") == "1":
+            self.stop_trace_path = os.path.join(
+                self.config.RESULTS_DIR,
+                f"stop_trace_ckpt_{checkpoint_index}_r{self.local_rank}.jsonl",
+            )
+            with open(self.stop_trace_path, "w"):
+                pass
 
         while len(self.stat_eps) < eps_to_eval:
             self.rollout('eval')
@@ -807,6 +920,19 @@ class RLTrainer(BaseVLNCETrainer):
         loss = 0.
         total_actions = 0.
         not_done_index = list(range(self.envs.num_envs))
+        distance_history = None
+        if self.stop_head is not None:
+            with autocast(enabled=False):
+                all_segments, all_valid, spans = self.segmenter.pool(all_txt_ids, all_txt_embeds.float())
+            if mode == "train":
+                distance_history = [[] for _ in not_done_index]
+        trace_p0 = mode == "eval" and self.p0_trace_path is not None
+        trace_stop = mode == "eval" and (self.stop_trace_path is not None or trace_p0)
+        if trace_p0:
+            histories = [SourceHistory(self.p0_run["source_radius"], self.p0_run["source_angle_deg"])
+                         for _ in not_done_index]
+        if trace_stop:
+            decision_traces = [[] for _ in not_done_index]
 
         have_real_pos = (mode == 'train' or self.config.VIDEO_OPTION)
         ghost_aug = self.config.IL.ghost_aug if mode == 'train' else 0
@@ -860,13 +986,20 @@ class RLTrainer(BaseVLNCETrainer):
             else:
                 cand_real_pos = [None] * self.envs.num_envs
 
+            if trace_p0:
+                source_updates = []
             for i in range(self.envs.num_envs):
                 cur_embeds = avg_pano_embeds[i]
                 cand_embeds = pano_embeds[i][vp_inputs['nav_types'][i]==1]
+                source_ids = {} if trace_p0 else None
                 self.gmaps[i].update_graph(prev_vp[i], stepk+1,
                                            cur_vp[i], cur_pos[i], cur_embeds,
                                            cand_vp[i], cand_pos[i], cand_embeds,
-                                           cand_real_pos[i])
+                                           cand_real_pos[i], source_ids=source_ids)
+                if trace_p0:
+                    source_updates.append(histories[not_done_index[i]].observe(
+                        source_ids, cur_pos[i].tolist(), cand_pos[i], cand_embeds.detach().cpu().tolist()
+                    ))
 
             nav_inputs = self._nav_gmap_variable(cur_vp, cur_pos, cur_ori)
             nav_inputs.update({
@@ -881,15 +1014,36 @@ class RLTrainer(BaseVLNCETrainer):
             for i, gmap in enumerate(self.gmaps):
                 gmap.node_stop_scores[cur_vp[i]] = nav_probs[i, 0].data.item()
 
-            # random sample demo
-            # logits = torch.randn(nav_inputs['gmap_masks'].shape).cuda()
-            # logits.masked_fill_(~nav_inputs['gmap_masks'], -float('inf'))
-            # logits.masked_fill_(nav_inputs['gmap_visited_masks'], -float('inf'))
+            # Cache the unmodified probability above. S2-S4 only change the
+            # current STOP logit. Ghost scores and graph updates are untouched.
+            base_logits = nav_logits
+            if self.stop_head is not None:
+                with autocast(enabled=False):
+                    nodes, cached, costs = graph_inputs(self.gmaps, cur_vp, nav_logits.device)
+                    valid = all_valid[not_done_index]
+                    visited = nav_inputs["gmap_img_fts"][:, 1:1 + len(nodes[0])]
+                    stop_out = self.stop_head(all_segments[not_done_index], valid,
+                                              visited.float(), cached, costs)
+                    nav_logits = torch.cat((
+                        base_logits[:, :1].float() + stop_out["delta"][:, None],
+                        base_logits[:, 1:].float(),
+                    ), dim=1)
+                    nav_probs = F.softmax(nav_logits, dim=1)
 
             if mode == 'train' or self.config.VIDEO_OPTION:
-                teacher_actions = self._teacher_action_new(nav_inputs['gmap_vp_ids'], no_vp_left)
+                teacher_actions = self._teacher_action_new(
+                    nav_inputs['gmap_vp_ids'], no_vp_left, distance_history
+                )
             if mode == 'train':
                 loss += F.cross_entropy(nav_logits, teacher_actions, reduction='sum', ignore_index=-100)
+                if self.stop_head is not None:
+                    with autocast(enabled=False):
+                        distances = torch.tensor(distance_history, device=nav_logits.device)
+                        aux = training_losses(stop_out, valid, distances)
+                        for name, value in aux.items():
+                            weight = getattr(self.config.FSP, name.upper() + "_WEIGHT")
+                            loss += weight * value
+                            self.logs["stop_" + name].append(value.detach().item() / len(nodes))
 
             # determine action
             if feedback == 'sample':
@@ -897,7 +1051,13 @@ class RLTrainer(BaseVLNCETrainer):
                 a_t = c.sample().detach()
                 a_t = torch.where(torch.rand_like(a_t, dtype=torch.float)<=sample_ratio, teacher_actions, a_t)
             elif feedback == 'argmax':
-                a_t = nav_logits.argmax(dim=-1)
+                # S1 changes only the stopping time. Preserve raw history scores
+                # above for the baseline's final stop-node selection.
+                choice_logits = nav_logits
+                if mode == "eval" and self.eval_stop_bias:
+                    choice_logits = nav_logits.clone()
+                    choice_logits[:, 0] += self.eval_stop_bias
+                a_t = choice_logits.argmax(dim=-1)
             else:
                 raise NotImplementedError
             cpu_a_t = a_t.cpu().numpy()
@@ -906,12 +1066,43 @@ class RLTrainer(BaseVLNCETrainer):
             env_actions = []
             use_tryout = (self.config.IL.tryout and not self.config.TASK_CONFIG.SIMULATOR.HABITAT_SIM_V0.ALLOW_SLIDING)
             for i, gmap in enumerate(self.gmaps):
-                if cpu_a_t[i] == 0 or stepk == self.max_len - 1 or no_vp_left[i]:
-                    # stop at node with max stop_prob
+                policy_stop = cpu_a_t[i] == 0
+                reached_limit = stepk == self.max_len - 1
+                if trace_stop:
+                    decision = {
+                        "step": stepk + 1,
+                        "policy_stop": bool(policy_stop),
+                        "planning_limit": reached_limit,
+                        "no_waypoint": bool(no_vp_left[i]),
+                        "stop_probability": gmap.node_stop_scores[cur_vp[i]],
+                        "current_node": cur_vp[i],
+                    }
+                    if self.stop_head is not None:
+                        decision["fsp"] = trace_fields(stop_out, i, spans[not_done_index[i]], nodes[i])
+                        decision["fsp"]["base_stop_logit"] = base_logits[i, 0].item()
+                        decision["fsp"]["stop_probability"] = nav_probs[i, 0].item()
+                    decision_traces[not_done_index[i]].append(decision)
+                    if trace_p0:
+                        decision["position"] = cur_pos[i].tolist()
+                        histories[not_done_index[i]].annotate(
+                            decision, nav_inputs["gmap_vp_ids"][i],
+                            nav_logits[i].detach().cpu().tolist(), source_updates[i]
+                        )
+                if policy_stop or reached_limit or no_vp_left[i]:
+                    # Compare S4/S5 against the same unmodified base stop probabilities.
                     vp_stop_scores = [(vp, stop_score) for vp, stop_score in gmap.node_stop_scores.items()]
                     stop_scores = [s[1] for s in vp_stop_scores]
                     stop_vp = vp_stop_scores[np.argmax(stop_scores)][0]
+                    if self.stop_mode == "S5":
+                        # Only visited nodes are present. The original controller
+                        # below still executes the return path and final STOP.
+                        if trace_stop:
+                            decision["fsp"]["baseline_stop_node"] = stop_vp
+                        stop_vp = nodes[i][stop_out["rank"][i].argmax().item()]
                     stop_pos = gmap.node_pos[stop_vp]
+                    if trace_stop:
+                        decision["selected_stop_node"] = stop_vp
+                        decision["selected_stop_position"] = np.asarray(stop_pos).tolist()
                     if self.config.IL.back_algo == 'control':
                         back_path = [(vp, gmap.node_pos[vp]) for vp in gmap.shortest_path[cur_vp[i]][stop_vp]]
                         back_path = back_path[1:]
@@ -936,6 +1127,8 @@ class RLTrainer(BaseVLNCETrainer):
                     )
                 else:
                     ghost_vp = nav_inputs['gmap_vp_ids'][i][cpu_a_t[i]]
+                    if trace_p0:
+                        decision["selected_ghost"] = ghost_vp
                     ghost_pos = gmap.ghost_aug_pos[ghost_vp]
                     _, front_vp = gmap.front_to_ghost_dist(ghost_vp)
                     front_pos = gmap.node_pos[front_vp]
@@ -983,6 +1176,11 @@ class RLTrainer(BaseVLNCETrainer):
             if mode == 'eval':
                 curr_eps = self.envs.current_episodes()
                 for i in range(self.envs.num_envs):
+                    if trace_stop:
+                        position_info = infos[i]["position"]
+                        decision = decision_traces[not_done_index[i]][-1]
+                        decision["position_samples_after_action"] = len(position_info["distance"])
+                        decision["episode_done"] = bool(dones[i])
                     if not dones[i]:
                         continue
                     info = infos[i]
@@ -1003,8 +1201,27 @@ class RLTrainer(BaseVLNCETrainer):
                     metric['ndtw'] = np.exp(-dtw_distance / (len(gt_path) * 3.))
                     metric['sdtw'] = metric['ndtw'] * metric['success']
                     metric['ghost_cnt'] = self.gmaps[i].ghost_cnt
+                    if trace_stop:
+                        record = {
+                            "episode_id": str(ep_id),
+                            "distance_to_goal_by_position": distances.tolist(),
+                            "positions": pred_path.tolist(),
+                            "decisions": decision_traces[not_done_index[i]],
+                        }
+                        if trace_p0:
+                            finish_episode(record["decisions"], record["distance_to_goal_by_position"],
+                                           record["positions"])
+                            with open(self.p0_trace_path, "a") as trace_file:
+                                json.dump(dict(record, run=self.p0_run, spl=float(metric["spl"])),
+                                          trace_file, allow_nan=False)
+                                trace_file.write("\n")
+                        if self.stop_trace_path and metric["oracle_success"] and not metric["success"]:
+                            with open(self.stop_trace_path, "a") as trace_file:
+                                json.dump(record, trace_file)
+                                trace_file.write("\n")
                     self.stat_eps[ep_id] = metric
-                    self.pbar.update()
+                    if self.pbar is not None:
+                        self.pbar.update()
 
             # record path
             if mode == 'infer':
@@ -1037,6 +1254,8 @@ class RLTrainer(BaseVLNCETrainer):
                 for i in reversed(list(range(self.envs.num_envs))):
                     if dones[i]:
                         not_done_index.pop(i)
+                        if distance_history is not None:
+                            distance_history.pop(i)
                         self.envs.pause_at(i)
                         observations.pop(i)
                         # graph stop

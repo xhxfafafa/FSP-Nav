@@ -22,6 +22,14 @@ _C.VIDEO_DIR = "videos/debug"
 _C.TENSORBOARD_DIR = "data/tensorboard_dirs/debug"
 _C.RESULTS_DIR = "data/checkpoints/pretrained/evals"
 
+# R2R stop adapter. Keep the ETPNav path unchanged unless explicitly enabled.
+_C.FSP = CN()
+_C.FSP.MODE = "baseline"  # S2: endpoint, S3: progress, S4: joint, S5: joint + rerank
+_C.FSP.WEIGHTS = ""
+_C.FSP.PROGRESS_WEIGHT = 1.0
+_C.FSP.ENDPOINT_WEIGHT = 1.0
+_C.FSP.RANKING_WEIGHT = 1.0
+
 # -----------------------------------------------------------------------------
 # EVAL CONFIG
 # -----------------------------------------------------------------------------
